@@ -575,6 +575,7 @@ def generate_cond(
         return file_path
 
     base_name = amended_prompt.replace(" ", "_").replace(",", "").replace(":", "").replace(";", "")
+    base_name = base_name[:100]  # Truncate to avoid Windows MAX_PATH limit
     file_path = get_unique_filename(base_name, seed, output_directory)
 
     torchaudio.save(file_path, wav_i16, sample_rate)

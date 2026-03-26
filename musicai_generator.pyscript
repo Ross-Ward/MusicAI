@@ -1,0 +1,273 @@
+"""
+musicai_generator.pyscript  -  FL Studio Piano Roll Script
+------------------------------------------------------------
+Name: MusicAI Generator
+Author: RC-stable-audio-tools
+
+Uses FILE-BASED communication with the API server (no networking needed).
+FL Studio's Python blocks sockets; instead we write a request JSON file
+to the system TEMP folder and poll for a response JSON file.
+
+SETUP:
+  1. Copy this file to:
+       %USERPROFILE%\Documents\Image-Line\FL Studio\Settings\Piano roll scripts\
+
+  2. Start the background worker (keep that window open):
+       launch_api_server.bat
+
+  3. Piano Roll → Script button → MusicAI Generator
+  4. Enter prompt, BPM, bars → Accept
+"""
+
+import flpianoroll as flp
+import json
+import os
+import time
+
+# -----------------------------------------------------------------------
+# Shared project paths (Auto-detected via Windows Shell API)
+# -----------------------------------------------------------------------
+def _get_docs_folder():
+    """Detects the real Windows Documents folder, even if relocated."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(512)
+    ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf)
+    return buf.value
+
+try:
+    _DOCS = _get_docs_folder()
+except Exception:
+    # Fallback to standard path if ctypes blocked
+    _DOCS = os.path.join(os.environ.get("USERPROFILE", "C:\\Users"), "Documents")
+
+TMP_DIR       = os.path.join(_DOCS, "Image-Line", "FL Studio", "Settings", "Piano roll scripts", "MusicAI_IPC")
+REQUEST_FILE  = os.path.join(TMP_DIR, "musicai_request.json")
+RESPONSE_FILE = os.path.join(TMP_DIR, "musicai_response.json")
+STATUS_FILE   = os.path.join(TMP_DIR, "musicai_status.json")
+
+POLL_INTERVAL = 1      # seconds between polls
+TIMEOUT_GEN   = 300    # max seconds to wait for generation
+
+# For debugging the actual error
+_LAST_ERROR    = None
+
+
+# -----------------------------------------------------------------------
+# IPC helpers
+# -----------------------------------------------------------------------
+def _read_status():
+    global _LAST_ERROR
+    """Read the server status file the API server keeps updated."""
+    try:
+        with open(STATUS_FILE, "r") as f:
+            return json.load(f)
+    except Exception as e:
+        _LAST_ERROR = str(e)
+        return None
+
+
+def _server_ok():
+    status = _read_status()
+    if status is None:
+        return False, (
+            "MusicAI server check failed.\n\n"
+            "Please start launch_api_server.bat.\n\n"
+            f"Error Detail: {_LAST_ERROR}\n\n"
+            f"Path: {STATUS_FILE}"
+        )
+    if not status.get("ready", False):
+        return False, "Model is still loading — please wait 30 s and try again."
+    return True, "OK"
+
+
+def _send_request(payload):
+    """Write payload to request file and wait for the response file."""
+    # Clean up any stale response
+    try:
+        os.remove(RESPONSE_FILE)
+    except OSError:
+        pass
+
+    # Write request
+    with open(REQUEST_FILE, "w") as f:
+        json.dump(payload, f)
+
+    # Poll for response
+    deadline = time.time() + TIMEOUT_GEN
+    while time.time() < deadline:
+        time.sleep(POLL_INTERVAL)
+        if os.path.exists(RESPONSE_FILE):
+            try:
+                with open(RESPONSE_FILE, "r") as f:
+                    result = json.load(f)
+                os.remove(RESPONSE_FILE)
+                return result
+            except Exception as e:
+                return {"error": f"Could not read response: {e}"}
+
+    return {"error": "Timed out waiting for generation (>5 min)."}
+
+
+# -----------------------------------------------------------------------
+# FL Studio script entry points
+# -----------------------------------------------------------------------
+def getName():    return "MusicAI Generator"
+def getVersion(): return "1.2"
+def getAuthor():  return "RC-stable-audio-tools"
+
+
+def createDialog():
+    status = _read_status()
+    ok, msg = _server_ok()
+
+    d = flp.ScriptDialog(
+        "MusicAI Generator - MIDI Creator",
+        "AI-Powered MIDI Generation\n"
+        "--------------------------------------------------"
+    )
+
+    if not ok:
+        # Show the warning but CONTINUE so fields appear
+        d.AddInputText("⚠️ UNREADY", "SERVER STILL LOADING... " + msg)
+
+    # --- SECTION: LAST GENERATION (Visual) ---
+    if status is None: status = {}
+    last_wav    = status.get("last_wav", "None yet")
+    last_prompt = status.get("last_prompt", "None yet")
+    d.AddInputText("Last Gen (Info Only)", last_prompt)
+    d.AddInputText("Last WAV (Drag to FL)", last_wav)
+
+    # --- SECTION: PROMPT & STYLE ---
+    d.AddInputText("Prompt", "melodic techno lead, arpeggio, minor key")
+    d.AddInputText("Negative Prompt", "cluttered, noise, percussion")
+    d.AddInputCombo("Style Tags", "None,Classic,Cinematic,Dark,Happy,Hard,Melodic,Minimal", 0)
+    
+    # --- SECTION: TIMING ---
+    d.AddInputKnobInt("BPM",   120,  40, 240)
+    d.AddInputKnobInt("Bars",    8,   1, 128)
+    
+    # --- SECTION: ADVANCED ---
+    d.AddInputKnobInt("Steps", 100,  10, 500)
+    d.AddInputKnob("Guidance (CFG)", 7.0, 1.0, 20.0)
+    d.AddInputKnobInt("Seed (-1=Random)", -1, -1, 1000000)
+    
+    return d
+
+
+def apply(form):
+    ok, msg = _server_ok()
+    if not ok:
+        flp.Utils.ShowMessage(msg)
+        return
+
+    # Extraction
+    prompt      = form.GetInputValue("Prompt")
+    neg_prompt  = form.GetInputValue("Negative Prompt")
+    style_idx   = int(form.GetInputValue("Style Tags"))
+    style_tags  = ["", "Classic", "Cinematic", "Dark", "Happy", "Hard", "Melodic", "Minimal"]
+    style       = style_tags[style_idx]
+    
+    bpm         = int(form.GetInputValue("BPM"))
+    bars        = int(form.GetInputValue("Bars"))
+    steps       = int(form.GetInputValue("Steps"))
+    cfg         = float(form.GetInputValue("Guidance (CFG)"))
+    seed        = int(form.GetInputValue("Seed (-1=Random)"))
+
+    seconds_total = round((bars * 4) / (bpm / 60.0), 2)
+    
+    # Build a descriptive prompt
+    prompt_parts = [p for p in [style, prompt.strip()] if p]
+    final_prompt = ", ".join(prompt_parts)
+    
+    fl_ppq  = flp.score.PPQ
+
+    payload = {
+        "prompt":          final_prompt,
+        "negative_prompt": neg_prompt,
+        "bpm":             bpm,
+        "bars":            bars,
+        "steps":         steps,
+        "cfg_scale":     cfg,
+        "seed":            seed,
+        "seconds_total":   seconds_total,
+        "fl_ppq":          fl_ppq,
+    }
+
+    # IMPORTANT: Clear any STALE response file BEFORE we send the new request
+    # This prevents the script from accidentally picking up the previous result.
+    try:
+        if os.path.exists(RESPONSE_FILE):
+            os.remove(RESPONSE_FILE)
+    except Exception:
+        pass
+
+    flp.Utils.ShowMessage(
+        f"Request sent!\n\n"
+        f"Generating {bars} bars @ {bpm} BPM...\n"
+        f"Prompt: {final_prompt}\n\n"
+        "Generation started. Wait for the server console\n"
+        "to finish, then the notes will appear shortly.\n\n"
+        "(Click OK to start the background poll.)"
+    )
+
+    # Fire-and-forget write — won't block FL Studio
+    try:
+        with open(REQUEST_FILE, "w") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        flp.Utils.ShowMessage(f"Failed to write request:\n{e}")
+        return
+
+    # Poll for up to 5 minutes
+    deadline = time.time() + TIMEOUT_GEN
+    while time.time() < deadline:
+        time.sleep(POLL_INTERVAL)
+        if os.path.exists(RESPONSE_FILE):
+            try:
+                with open(RESPONSE_FILE, "r") as f:
+                    result = json.load(f)
+                try:
+                    os.remove(RESPONSE_FILE)
+                except Exception:
+                    pass
+                break
+            except Exception:
+                continue
+    else:
+        flp.Utils.ShowMessage("Timed out waiting for generation (5 min).")
+        return
+
+    if "error" in result:
+        flp.Utils.ShowMessage("Generation failed:\n\n" + result["error"])
+        return
+
+    notes       = result.get("notes", [])
+    wav_path    = result.get("wav_path", "")
+    used_prompt = result.get("prompt_used", final_prompt)
+
+    if not notes:
+        flp.Utils.ShowMessage(
+            "Audio generated — no MIDI notes returned.\n\n"
+            "Install basic-pitch to enable MIDI:\n"
+            "  pip install basic-pitch\n\n"
+            "WAV:\n" + wav_path
+        )
+        return
+
+    # Insert notes into Piano Roll
+    flp.score.clear(True)   # Clear patterns and markers
+    for n in notes:
+        note          = flp.Note()
+        note.number   = int(n["number"])
+        note.time     = int(n["time_ticks"])
+        note.length   = max(1, int(n["duration_ticks"]))
+        note.velocity = max(0.0, min(1.0, float(n["velocity_f"])))
+        note.color    = 0
+        note.selected = True   # Select automatically!
+        flp.score.addNote(note)
+
+    flp.Utils.ShowMessage(
+        f"Done!  {len(notes)} notes inserted.\n\n"
+        f"Prompt: {used_prompt}\n"
+        f"WAV:    {wav_path}"
+    )
